@@ -8,11 +8,14 @@ import br.weti.inscricoes.dominio.TipoAtividade;
 import br.weti.inscricoes.repositorio.AtividadeRepository;
 import br.weti.inscricoes.repositorio.InscricaoRepository;
 import br.weti.inscricoes.repositorio.ParticipanteRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,6 +23,8 @@ import java.util.Map;
 
 @Service
 public class InscricaoService {
+
+    private static final Logger log = LoggerFactory.getLogger(InscricaoService.class);
 
     private final InscricaoRepository inscricaoRepository;
     private final ParticipanteRepository participanteRepository;
@@ -33,6 +38,26 @@ public class InscricaoService {
         this.atividadeRepository = atividadeRepository;
     }
 
+    /**
+     * Inscreve um participante em uma atividade do evento.
+     *
+     * <p>Valida, nesta ordem: existência de participante e atividade, duplicidade de inscrição
+     * confirmada, limite de 4 inscrições confirmadas, conflito de horário e disponibilidade de
+     * vagas. Em caso de sucesso, persiste a inscrição com status
+     * {@link StatusInscricao#CONFIRMADA}, calcula a carga horária apenas para a resposta e
+     * simula o envio de e-mail no console.</p>
+     *
+     * <p><b>Comportamento atual:</b> a checagem de vagas só rejeita quando
+     * {@code inscritos > vagas} (permite uma inscrição além da capacidade) e a checagem de
+     * conflito só detecta atividade totalmente contida no novo intervalo. Ver AGENTS.md.</p>
+     *
+     * @param participanteId identificador do participante
+     * @param atividadeId identificador da atividade
+     * @return mapa com id, participante, atividade, status, cargaHoraria e vagasRestantes
+     * @throws RecursoNaoEncontradoException se o participante ou a atividade não existir
+     * @throws RegraNegocioException se já houver inscrição confirmada na atividade, se o limite
+     *         de 4 inscrições tiver sido atingido, se houver conflito de horário ou se não houver vagas
+     */
     @Transactional
     public Map<String, Object> inscrever(Long participanteId, Long atividadeId) {
         Participante p = participanteRepository.findById(participanteId).orElse(null);
@@ -78,11 +103,11 @@ public class InscricaoService {
         // carga horária para o certificado
         double carga;
         if (a.getTipo() == TipoAtividade.MINICURSO) {
-            carga = Duration.between(a.getInicio(), a.getFim()).toMinutes() / 60.0;
+            carga = duracaoEmHoras(a);
         } else if (a.getTipo() == TipoAtividade.PALESTRA) {
             carga = 1;
         } else if (a.getTipo() == TipoAtividade.OFICINA) {
-            carga = Duration.between(a.getInicio(), a.getFim()).toMinutes() / 60.0 * 1.5;
+            carga = duracaoEmHoras(a) * 1.5;
         } else {
             carga = 0;
         }
@@ -94,7 +119,7 @@ public class InscricaoService {
                 + "Início: " + a.getInicio().format(f) + "\n"
                 + "Carga horária: " + carga + "h\n"
                 + "Equipe wETI";
-        System.out.println("[EMAIL para " + p.getEmail() + "]\n" + corpo);
+        log.info("[EMAIL para {}]\n{}", p.getEmail(), corpo);
 
         Map<String, Object> resposta = new LinkedHashMap<>();
         resposta.put("id", inscricao.getId());
@@ -106,6 +131,16 @@ public class InscricaoService {
         return resposta;
     }
 
+    /**
+     * Cancela logicamente uma inscrição, mudando seu status para
+     * {@link StatusInscricao#CANCELADA}. A linha não é removida e, como a contagem de vagas
+     * considera apenas inscrições confirmadas, a vaga volta a ficar disponível. O e-mail de
+     * cancelamento é simulado no console.
+     *
+     * @param inscricaoId identificador da inscrição
+     * @throws RecursoNaoEncontradoException se a inscrição não existir
+     * @throws RegraNegocioException se a inscrição já estiver cancelada
+     */
     @Transactional
     public void cancelar(Long inscricaoId) {
         Inscricao inscricao = inscricaoRepository.findById(inscricaoId)
@@ -114,15 +149,51 @@ public class InscricaoService {
             throw new RegraNegocioException("Inscrição já cancelada");
         }
         inscricao.cancelar();
-        System.out.println("[EMAIL para " + inscricao.getParticipante().getEmail() + "]\n"
-                + "Sua inscrição em \"" + inscricao.getAtividade().getTitulo() + "\" foi cancelada.");
+        log.info("[EMAIL para {}]\nSua inscrição em \"{}\" foi cancelada.",
+                inscricao.getParticipante().getEmail(),
+                inscricao.getAtividade().getTitulo());
     }
 
+    /**
+     * Lista todas as inscrições de um participante, incluindo as canceladas.
+     *
+     * <p>Não valida a existência do participante: um id inexistente resulta em lista vazia. A
+     * verificação que devolve 404 é feita pelo controller que chama este método.</p>
+     *
+     * @param participanteId identificador do participante
+     * @return inscrições do participante (confirmadas e canceladas)
+     */
     public List<Inscricao> listarDoParticipante(Long participanteId) {
         return inscricaoRepository.findByParticipanteId(participanteId);
     }
 
+    /**
+     * Calcula as vagas restantes de uma atividade como
+     * {@code vagas - número de inscrições confirmadas}.
+     *
+     * <p>Como só conta inscrições {@link StatusInscricao#CONFIRMADA}, vagas de inscrições
+     * canceladas são liberadas. No comportamento atual, valores negativos são possíveis quando há
+     * overbooking.</p>
+     *
+     * @param a atividade consultada
+     * @return número de vagas restantes (pode ser negativo no estado atual)
+     */
     public int vagasRestantes(Atividade a) {
         return a.getVagas() - inscricaoRepository.findByAtividadeIdAndStatus(a.getId(), StatusInscricao.CONFIRMADA).size();
+    }
+
+    /**
+     * Calcula a duração da atividade em horas.
+     *
+     * <p>Os horários do domínio são {@link LocalDateTime} (sem fuso). Para que o cálculo de
+     * {@link Duration} seja correto em fusos com horário de verão, os valores são convertidos para
+     * {@link java.time.ZonedDateTime} no fuso padrão da JVM antes da diferença.</p>
+     *
+     * @param a atividade cuja duração será calculada
+     * @return duração em horas
+     */
+    private static double duracaoEmHoras(Atividade a) {
+        ZoneId fuso = ZoneId.systemDefault();
+        return Duration.between(a.getInicio().atZone(fuso), a.getFim().atZone(fuso)).toMinutes() / 60.0;
     }
 }
