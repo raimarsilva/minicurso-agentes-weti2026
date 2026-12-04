@@ -41,6 +41,20 @@ public class Inscricao {
         this.status = StatusInscricao.CANCELADA;
     }
 
+    /**
+     * Coloca a inscrição na lista de espera.
+     */
+    public void entrarNaListaEspera() {
+        this.status = StatusInscricao.LISTA_ESPERA;
+    }
+
+    /**
+     * Promove uma inscrição da lista de espera para confirmada.
+     */
+    public void promover() {
+        this.status = StatusInscricao.CONFIRMADA;
+    }
+
     public Long getId() { return id; }
     public Participante getParticipante() { return participante; }
     public Atividade getAtividade() { return atividade; }

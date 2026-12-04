@@ -41,22 +41,23 @@ public class InscricaoService {
     /**
      * Inscreve um participante em uma atividade do evento.
      *
-     * <p>Valida, nesta ordem: existência de participante e atividade, duplicidade de inscrição
-     * confirmada, limite de 4 inscrições confirmadas, conflito de horário e disponibilidade de
-     * vagas. Em caso de sucesso, persiste a inscrição com status
-     * {@link StatusInscricao#CONFIRMADA}, calcula a carga horária apenas para a resposta e
-     * simula o envio de e-mail no console.</p>
+     * <p>Valida, nesta ordem: existência de participante e atividade; duplicidade de inscrição
+     * ativa (confirmada ou em lista de espera); limite de 4 inscrições confirmadas; conflito de
+     * horário com atividades confirmadas. Havendo vaga, a inscrição é criada como
+     * {@link StatusInscricao#CONFIRMADA}; caso contrário, entra em
+     * {@link StatusInscricao#LISTA_ESPERA}. A carga horária é calculada apenas para a resposta e
+     * o envio de e-mail é simulado no log.</p>
      *
-     * <p><b>Comportamento atual:</b> a checagem de vagas só rejeita quando
-     * {@code inscritos > vagas} (permite uma inscrição além da capacidade) e a checagem de
-     * conflito só detecta atividade totalmente contida no novo intervalo. Ver AGENTS.md.</p>
+     * <p>As validações de limite e de horário consideram somente inscrições confirmadas; a lista
+     * de espera não conta para nenhuma delas.</p>
      *
      * @param participanteId identificador do participante
      * @param atividadeId identificador da atividade
-     * @return mapa com id, participante, atividade, status, cargaHoraria e vagasRestantes
+     * @return mapa com id, participante, atividade, status, cargaHoraria, vagasRestantes e
+     *         posicaoNaFila ({@code null} quando a inscrição é confirmada)
      * @throws RecursoNaoEncontradoException se o participante ou a atividade não existir
-     * @throws RegraNegocioException se já houver inscrição confirmada na atividade, se o limite
-     *         de 4 inscrições tiver sido atingido, se houver conflito de horário ou se não houver vagas
+     * @throws RegraNegocioException se já houver inscrição ativa na atividade, se o limite de 4
+     *         inscrições confirmadas tiver sido atingido ou se houver conflito de horário
      */
     @Transactional
     public Map<String, Object> inscrever(Long participanteId, Long atividadeId) {
@@ -69,22 +70,23 @@ public class InscricaoService {
             throw new RecursoNaoEncontradoException("Atividade " + atividadeId + " não encontrada");
         }
 
+        // não pode se inscrever duas vezes na mesma atividade (confirmado ou em espera)
+        boolean jaInscrito = inscricaoRepository.existsByParticipanteIdAndAtividadeIdAndStatusIn(
+                p.getId(), a.getId(),
+                List.of(StatusInscricao.CONFIRMADA, StatusInscricao.LISTA_ESPERA));
+        if (jaInscrito) {
+            throw new RegraNegocioException("Participante já inscrito nesta atividade");
+        }
+
         List<Inscricao> doParticipante =
                 inscricaoRepository.findByParticipanteIdAndStatus(p.getId(), StatusInscricao.CONFIRMADA);
 
-        // não pode se inscrever duas vezes na mesma atividade
-        for (Inscricao i : doParticipante) {
-            if (i.getAtividade().getId().equals(a.getId())) {
-                throw new RegraNegocioException("Participante já inscrito nesta atividade");
-            }
-        }
-
-        // limite de inscrições por participante
+        // limite de inscrições por participante (só confirmadas)
         if (doParticipante.size() >= 4) {
             throw new RegraNegocioException("Limite de inscrições atingido");
         }
 
-        // conflito de horário
+        // conflito de horário (só confirmadas)
         for (Inscricao i : doParticipante) {
             Atividade outra = i.getAtividade();
             if (outra.getInicio().isAfter(a.getInicio()) && outra.getFim().isBefore(a.getFim())) {
@@ -92,13 +94,17 @@ public class InscricaoService {
             }
         }
 
-        // vagas
+        // vagas: sem vaga, entra na lista de espera
         int inscritos = inscricaoRepository.findByAtividadeIdAndStatus(a.getId(), StatusInscricao.CONFIRMADA).size();
-        if (inscritos > a.getVagas()) {
-            throw new RegraNegocioException("Atividade lotada");
+        boolean lotada = inscritos >= a.getVagas();
+        int posicaoNaFila = 0;
+        Inscricao inscricao = new Inscricao(p, a, LocalDateTime.now());
+        if (lotada) {
+            posicaoNaFila = (int) inscricaoRepository.countByAtividadeIdAndStatus(
+                    a.getId(), StatusInscricao.LISTA_ESPERA) + 1;
+            inscricao.entrarNaListaEspera();
         }
-
-        Inscricao inscricao = inscricaoRepository.save(new Inscricao(p, a, LocalDateTime.now()));
+        inscricao = inscricaoRepository.save(inscricao);
 
         // carga horária para o certificado
         double carga;
@@ -114,11 +120,19 @@ public class InscricaoService {
 
         // notificação por e-mail (simulada)
         DateTimeFormatter f = DateTimeFormatter.ofPattern("dd/MM/yyyy 'às' HH:mm");
-        String corpo = "Olá, " + p.getNome() + "!\n"
-                + "Sua inscrição em \"" + a.getTitulo() + "\" foi confirmada.\n"
-                + "Início: " + a.getInicio().format(f) + "\n"
-                + "Carga horária: " + carga + "h\n"
-                + "Equipe wETI";
+        String corpo;
+        if (lotada) {
+            corpo = "Olá, " + p.getNome() + "!\n"
+                    + "Você entrou na lista de espera de \"" + a.getTitulo() + "\".\n"
+                    + "Posição na fila: " + posicaoNaFila + "\n"
+                    + "Equipe wETI";
+        } else {
+            corpo = "Olá, " + p.getNome() + "!\n"
+                    + "Sua inscrição em \"" + a.getTitulo() + "\" foi confirmada.\n"
+                    + "Início: " + a.getInicio().format(f) + "\n"
+                    + "Carga horária: " + carga + "h\n"
+                    + "Equipe wETI";
+        }
         log.info("[EMAIL para {}]\n{}", p.getEmail(), corpo);
 
         Map<String, Object> resposta = new LinkedHashMap<>();
@@ -127,15 +141,21 @@ public class InscricaoService {
         resposta.put("atividade", a.getTitulo());
         resposta.put("status", inscricao.getStatus().name());
         resposta.put("cargaHoraria", carga);
-        resposta.put("vagasRestantes", a.getVagas() - inscritos - 1);
+        resposta.put("vagasRestantes", a.getVagas() - inscritos - (lotada ? 0 : 1));
+        resposta.put("posicaoNaFila", lotada ? posicaoNaFila : null);
         return resposta;
     }
 
     /**
      * Cancela logicamente uma inscrição, mudando seu status para
      * {@link StatusInscricao#CANCELADA}. A linha não é removida e, como a contagem de vagas
-     * considera apenas inscrições confirmadas, a vaga volta a ficar disponível. O e-mail de
-     * cancelamento é simulado no console.
+     * considera apenas inscrições confirmadas, a vaga volta a ficar disponível.
+     *
+     * <p>Se a inscrição cancelada era {@link StatusInscricao#CONFIRMADA}, a inscrição em
+     * {@link StatusInscricao#LISTA_ESPERA} mais antiga da mesma atividade é promovida
+     * automaticamente para confirmada e o participante é notificado (e-mail simulado no log).
+     * Cancelar uma inscrição em lista de espera não promove ninguém. Na promoção, as regras de
+     * limite e de conflito de horário não são revalidadas.</p>
      *
      * @param inscricaoId identificador da inscrição
      * @throws RecursoNaoEncontradoException se a inscrição não existir
@@ -148,10 +168,26 @@ public class InscricaoService {
         if (inscricao.getStatus() == StatusInscricao.CANCELADA) {
             throw new RegraNegocioException("Inscrição já cancelada");
         }
+
+        boolean eraConfirmada = inscricao.getStatus() == StatusInscricao.CONFIRMADA;
+        Atividade atividade = inscricao.getAtividade();
         inscricao.cancelar();
         log.info("[EMAIL para {}]\nSua inscrição em \"{}\" foi cancelada.",
                 inscricao.getParticipante().getEmail(),
-                inscricao.getAtividade().getTitulo());
+                atividade.getTitulo());
+
+        if (eraConfirmada) {
+            inscricaoRepository
+                    .findFirstByAtividadeIdAndStatusOrderByDataHoraAscIdAsc(
+                            atividade.getId(), StatusInscricao.LISTA_ESPERA)
+                    .ifPresent(promovida -> {
+                        promovida.promover();
+                        log.info("[EMAIL para {}]\nSua inscrição em \"{}\" foi confirmada "
+                                        + "(promovida da lista de espera).",
+                                promovida.getParticipante().getEmail(),
+                                atividade.getTitulo());
+                    });
+        }
     }
 
     /**
@@ -165,6 +201,21 @@ public class InscricaoService {
      */
     public List<Inscricao> listarDoParticipante(Long participanteId) {
         return inscricaoRepository.findByParticipanteId(participanteId);
+    }
+
+    /**
+     * Lista as inscrições em lista de espera de uma atividade, em ordem de chegada.
+     *
+     * @param atividadeId identificador da atividade
+     * @return inscrições em espera ordenadas por {@code dataHora} e, em empate, por id
+     * @throws RecursoNaoEncontradoException se a atividade não existir
+     */
+    public List<Inscricao> listaEspera(Long atividadeId) {
+        if (!atividadeRepository.existsById(atividadeId)) {
+            throw new RecursoNaoEncontradoException("Atividade " + atividadeId + " não encontrada");
+        }
+        return inscricaoRepository.findByAtividadeIdAndStatusOrderByDataHoraAscIdAsc(
+                atividadeId, StatusInscricao.LISTA_ESPERA);
     }
 
     /**
