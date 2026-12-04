@@ -56,8 +56,9 @@ src/test/java/                   # JUnit 5 + MockMvc
 ### Modelo de domínio
 
 - `Evento` 1—N `Atividade`; `Participante` N—N `Atividade` via `Inscricao`.
-- `Inscricao` guarda `dataHora`, `status` (`CONFIRMADA`/`CANCELADA`) e referencia participante e
-  atividade. O cancelamento é lógico (`cancelar()` muda o status), não exclui a linha.
+- `Inscricao` guarda `dataHora`, `status` (`CONFIRMADA`/`LISTA_ESPERA`/`CANCELADA`) e referencia
+  participante e atividade. O cancelamento é lógico (`cancelar()` muda o status), não exclui a linha.
+  A promoção da espera usa `Inscricao.promover()`.
 - Entidades usam construtor `protected` vazio + construtor de negócio, getters sem setters. Mantenha
   esse padrão.
 - `Atividade.evento` tem `@JsonIgnore` para evitar ciclo na serialização.
@@ -66,10 +67,12 @@ src/test/java/                   # JUnit 5 + MockMvc
 ## Fluxo e pontos de extensão
 
 `POST /api/inscricoes` → `InscricaoController` (valida record) → `InscricaoService.inscrever`
-(`@Transactional`: existência → duplicidade → limite de 4 → horário → vagas) → `save` → resposta
-com carga horária e vagas restantes. `DELETE` só marca `CANCELADA`; como a capacidade conta apenas
-`CONFIRMADA`, a vaga volta na hora. A carga horária (`MINICURSO` = horas, `PALESTRA` = 1h,
-`OFICINA` = horas × 1,5) é calculada na resposta e **não é persistida**.
+(`@Transactional`: existência → duplicidade ativa → limite de 4 → horário → vagas) → `save` →
+resposta com carga horária, vagas restantes e `posicaoNaFila`. Havendo vaga a inscrição nasce
+`CONFIRMADA`; sem vaga, nasce `LISTA_ESPERA` (201) e recebe a posição na fila. `DELETE` marca
+`CANCELADA`; se era confirmada, promove a espera mais antiga da atividade. A carga horária
+(`MINICURSO` = horas, `PALESTRA` = 1h, `OFICINA` = horas × 1,5) é calculada na resposta e **não é
+persistida**.
 
 Onde mexer:
 
@@ -95,9 +98,10 @@ Seed a cada boot (IDs estáveis): evento 1 — wETI 2026; atividades 1 Abertura 
 | GET | `/api/eventos/{id}/atividades` | atividades ordenadas por início, com `vagasRestantes` (evento inexistente devolve lista vazia, não 404) |
 | POST | `/api/participantes` | 201 + participante; corpo `{nome, email, instituicao}` |
 | GET | `/api/participantes/{id}` | participante |
-| GET | `/api/participantes/{id}/inscricoes` | todas as inscrições do participante (confirmadas e canceladas) |
-| POST | `/api/inscricoes` | 201 + `{id, participante, atividade, status, cargaHoraria, vagasRestantes}`; corpo `{participanteId, atividadeId}` |
-| DELETE | `/api/inscricoes/{id}` | 204; cancela a inscrição |
+| GET | `/api/participantes/{id}/inscricoes` | todas as inscrições do participante (confirmadas, em espera e canceladas) |
+| GET | `/api/atividades/{id}/lista-espera` | fila em ordem de chegada: `{posicao, participanteId, nome, dataHora}`; 404 se a atividade não existir |
+| POST | `/api/inscricoes` | 201 + `{id, participante, atividade, status, cargaHoraria, vagasRestantes, posicaoNaFila}`; corpo `{participanteId, atividadeId}`; sem vaga → `LISTA_ESPERA` (`posicaoNaFila` preenchida; `null` quando confirmada) |
+| DELETE | `/api/inscricoes/{id}` | 204; cancela; se era `CONFIRMADA`, promove a espera mais antiga |
 
 - `RegraNegocioException` → **422** com `ProblemDetail`; `RecursoNaoEncontradoException` → **404**.
   Erros de validação (`@Valid`) seguem o padrão do Spring (**400**) e não passam pelo `ErroHandler`.
@@ -108,10 +112,15 @@ Seed a cada boot (IDs estáveis): evento 1 — wETI 2026; atividades 1 Abertura 
 `InscricaoService.inscrever` valida, nesta ordem:
 
 1. Participante e atividade existem (senão 404).
-2. Participante não tem outra inscrição **confirmada** na mesma atividade (422).
-3. Participante tem menos de **4** inscrições confirmadas (422).
-4. Sem conflito de horário com as demais atividades confirmadas — *ver bug abaixo*.
-5. Há vagas na atividade — *ver bug abaixo*.
+2. Participante não tem outra inscrição **ativa** (confirmada ou em lista de espera) na mesma
+   atividade (422).
+3. Participante tem menos de **4** inscrições confirmadas (422); a lista de espera não conta.
+4. Sem conflito de horário com as demais atividades confirmadas (422) — *ver bug de horário abaixo*.
+5. Se `inscritos >= vagas`, a inscrição é criada como **`LISTA_ESPERA`**; senão, **`CONFIRMADA`**.
+
+A lista de espera é ordenada por `dataHora` e, em empate, por id; `posicaoNaFila` é 1-based. Ao
+cancelar uma inscrição `CONFIRMADA`, a espera mais antiga da atividade é promovida a `CONFIRMADA`
+(sem revalidar limite ou horário) e notificada. Cancelar uma `LISTA_ESPERA` não promove ninguém.
 
 Depois grava a inscrição e calcula a carga horária **apenas para a resposta/e-mail** (não persiste):
 `MINICURSO` = duração em horas; `PALESTRA` = 1h; `OFICINA` = duração × 1,5.
@@ -125,8 +134,6 @@ Não corrija por conta própria: os roteiros pedem que o aluno os encontre e tra
 - **Conflito de horário:** a checagem usa `outra.inicio.isAfter(a.inicio) && outra.fim.isBefore(a.fim)`,
   ou seja, só rejeita atividade que esteja *totalmente contida* na nova. Sobreposições parciais e
   intervalos iguais passam.
-- **Vagas:** compara `inscritos > vagas` (deveria impedir quando `inscritos >= vagas`), permitindo
-  uma inscrição além da capacidade e `vagasRestantes` negativo.
 - **E-mail duplicado:** a checagem é feita com o valor ainda não normalizado e é case-sensitive;
   `Ana@x.com` e `ana@x.com` viram participantes distintos. A normalização/trim é só no `save`.
 - **Concorrência:** não há constraint única em `(participante, atividade)` nem lock; duas requisições

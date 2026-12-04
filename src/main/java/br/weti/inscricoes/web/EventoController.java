@@ -1,6 +1,5 @@
 package br.weti.inscricoes.web;
 
-import br.weti.inscricoes.dominio.Atividade;
 import br.weti.inscricoes.dominio.Evento;
 import br.weti.inscricoes.repositorio.AtividadeRepository;
 import br.weti.inscricoes.repositorio.EventoRepository;
